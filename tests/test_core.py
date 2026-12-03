@@ -285,6 +285,36 @@ class TestMicroPythonSync(unittest.TestCase):
         self.assertTrue(stopped)
         self.assertEqual(sum(w.count(b"\x03") for w in repl._ser.writes), 1)
 
+    def test_exec_raw_single_packet_response(self) -> None:
+        class FakeSerial:
+            def __init__(self) -> None:
+                self.writes = []
+                # USB-Serial-JTAG のように OK + stdout + \x04 + \x04> が1パケットで届くケース
+                self._rx = [b"OK[1, 2, 3]\r\n\x04\x04>"]
+
+            @property
+            def in_waiting(self) -> int:
+                return len(self._rx[0]) if self._rx else 0
+
+            def read(self, n: int = 1) -> bytes:
+                return self._rx.pop(0) if self._rx else b""
+
+            def write(self, data: bytes) -> int:
+                self.writes.append(data)
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def reset_input_buffer(self) -> None:
+                pass
+
+        with mock.patch.object(mpy, "serial", object()):
+            repl = mpy.MicroPythonRepl(port="COM5", safe_mode=False)
+            repl._ser = FakeSerial()
+            out = repl.exec_raw("print([1, 2, 3])")
+        self.assertEqual(out, "[1, 2, 3]\r\n")
+
 
 class TestGitManager(unittest.TestCase):
     def test_init_and_status(self) -> None:

@@ -73,6 +73,7 @@ class MicroPythonRepl:
         self.stop_mode = stop_mode  # "auto" | "none" | "force"
         self.log_cb = log_cb
         self._ser = None
+        self._rx_buf = bytearray()
 
     def open(self) -> None:
         ser = serial.Serial()
@@ -128,21 +129,31 @@ class MicroPythonRepl:
             return self._ser.read(waiting)
         return self._ser.read(1)
 
+    def _clear_rx_buffer(self) -> None:
+        self._rx_buf.clear()
+        if self._ser is not None:
+            self._ser.reset_input_buffer()
+
     def _read_until(self, ending: bytes, timeout: Optional[float] = None) -> bytes:
         assert self._ser is not None
         deadline = time.monotonic() + (timeout if timeout is not None else self.timeout)
-        buf = bytearray()
-        while time.monotonic() < deadline:
+        while True:
+            idx = self._rx_buf.find(ending)
+            if idx != -1:
+                end_pos = idx + len(ending)
+                result = bytes(self._rx_buf[:end_pos])
+                del self._rx_buf[:end_pos]
+                return result
+            if time.monotonic() >= deadline:
+                break
             waiting = getattr(self._ser, "in_waiting", 0)
             chunk = self._ser.read(max(1, waiting))
             if chunk:
-                buf.extend(chunk)
-                if ending in buf:
-                    return bytes(buf)
+                self._rx_buf.extend(chunk)
             else:
                 time.sleep(0.01)
         raise MicroPythonError(
-            f"デバイス応答タイムアウト (期待終端: {ending!r}, 受信末尾: {bytes(buf[-120:])!r})"
+            f"デバイス応答タイムアウト (期待終端: {ending!r}, 受信末尾: {bytes(self._rx_buf[-120:])!r})"
         )
 
     def _wait_for_prompt(self, wait_sec: float) -> bool:
@@ -156,7 +167,7 @@ class MicroPythonRepl:
                 buf.extend(chunk)
                 if b">>> " in buf or buf.rstrip().endswith(b">>>"):
                     time.sleep(0.1)
-                    self._ser.reset_input_buffer()
+                    self._clear_rx_buffer()
                     return True
             else:
                 time.sleep(0.015)
@@ -184,11 +195,11 @@ class MicroPythonRepl:
         if self.stop_mode == "none":
             if self.log_cb:
                 self.log_cb("[MicroPython] Ctrl-C をスキップしてそのまま接続します。\n")
-            self._ser.reset_input_buffer()
+            self._clear_rx_buffer()
             return True
 
         # まず改行だけで既に REPL が待機中か確認する（無用な Ctrl-C によるフリーズを回避）
-        self._ser.reset_input_buffer()
+        self._clear_rx_buffer()
         self._ser.write(b"\r\n")
         try:
             self._ser.flush()
@@ -228,7 +239,7 @@ class MicroPythonRepl:
                     )
                 return True
 
-        self._ser.reset_input_buffer()
+        self._clear_rx_buffer()
         if self.log_cb:
             self.log_cb("[MicroPython] プロンプト応答なし、Raw REPL への移行を試みます...\n")
         return False
@@ -239,7 +250,7 @@ class MicroPythonRepl:
 
         last_err: Optional[Exception] = None
         for retry in range(2):
-            self._ser.reset_input_buffer()
+            self._clear_rx_buffer()
             self._ser.write(b"\r\x01")
             try:
                 self._ser.flush()
