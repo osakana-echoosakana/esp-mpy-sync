@@ -144,7 +144,7 @@ class TestMicroPythonSync(unittest.TestCase):
 
         class FakeRepl:
             def __init__(self, *args, **kwargs):
-                pass
+                self.safe_mode = kwargs.get("safe_mode", True)
 
             def __enter__(self):
                 return self
@@ -152,12 +152,21 @@ class TestMicroPythonSync(unittest.TestCase):
             def __exit__(self, exc_type, exc, tb):
                 pass
 
-            def exec_raw(self, code: str, timeout: float = 15.0) -> str:
+            def exec_raw(self, code: str, timeout: float = 20.0) -> str:
                 if "os.listdir" in code:
                     return walk_json
+                if "gc.collect()" in code:
+                    return ""
                 for path, content in fake_fs.items():
                     if repr(path) in code:
-                        return base64.b64encode(content).decode("ascii") + "\n"
+                        offset = 0
+                        if "_f.seek(" in code:
+                            offset = int(code.split("_f.seek(", 1)[1].split(")", 1)[0])
+                        step = 2048
+                        if "_f.read(" in code:
+                            step = int(code.split("_f.read(", 1)[1].split(")", 1)[0])
+                        chunk = content[offset : offset + step]
+                        return (base64.b64encode(chunk).decode("ascii") + "\n") if chunk else "\n"
                 return ""
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -176,6 +185,7 @@ class TestMicroPythonSync(unittest.TestCase):
         class FakeRepl:
             def __init__(self, *args, **kwargs):
                 self.reset_called = False
+                self.safe_mode = kwargs.get('safe_mode', True)
 
             def __enter__(self):
                 return self

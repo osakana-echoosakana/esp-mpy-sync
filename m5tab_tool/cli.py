@@ -50,7 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mpull = sub.add_parser("mpy-pull", help="MicroPythonデバイスからフォルダ構造ごと吸い出す")
     p_mpull.add_argument("--port", required=True, help="COMポート (例: COM5)")
     p_mpull.add_argument("--out-dir", default="mpy_workspace", help="保存先ローカルフォルダ")
-    p_mpull.add_argument("--remote-root", default="/", help="デバイス側ルートパス (デフォルト: /)")
+    p_mpull.add_argument("--remote-root", "--remote-dir", dest="remote_root", default="/", help="吸い出すデバイス側フォルダパス (例: /flash/apps)")
     p_mpull.add_argument("--baud", type=int, default=DEFAULT_MPY_BAUD)
     p_mpull.add_argument("--git-push", action="store_true", help="吸い出し後に自動で git commit & push")
     p_mpull.add_argument("--branch", default="main", help="Gitプッシュ先ブランチ")
@@ -59,7 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mpush = sub.add_parser("mpy-push", help="ローカルフォルダ内のプログラム一式をMicroPythonデバイスへ書き込む")
     p_mpush.add_argument("--port", required=True, help="COMポート (例: COM5)")
     p_mpush.add_argument("--src-dir", default="mpy_workspace", help="送信元ローカルフォルダ")
-    p_mpush.add_argument("--remote-root", default="/", help="デバイス側ルートパス (デフォルト: /)")
+    p_mpush.add_argument("--remote-root", "--remote-dir", dest="remote_root", default="/", help="書き込み先のデバイス側フォルダパス (例: /flash/apps)")
     p_mpush.add_argument("--baud", type=int, default=DEFAULT_MPY_BAUD)
     p_mpush.add_argument("--no-reset", action="store_true", help="書き込み後のソフトリセットを行わない")
 

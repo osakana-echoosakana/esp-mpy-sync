@@ -1,6 +1,6 @@
 ; Inno Setup Script for ESP & MicroPython Sync
 #define MyAppName "ESP-MPy-Sync"
-#define MyAppVersion "2.0.1"
+#define MyAppVersion "2.1.0"
 #define MyAppPublisher "osakana-echoosakana"
 #define MyAppExeName "ESP-MPy-Sync.exe"
 

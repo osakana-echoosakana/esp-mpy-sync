@@ -1,7 +1,13 @@
 """COMポート経由の MicroPython Raw REPL フォルダ吸い出し・書き込みモジュール.
 
-M5Stack Tab5 (UIFlow2 / MicroPython)、ESP32、ESP32-S3、ESP32-C3、ESP32-C6、
+M5Stack Tab5 (ESP32-P4 / UIFlow2 / MicroPython)、ESP32、ESP32-S3、ESP32-C3、ESP32-C6、
 Raspberry Pi Pico など、COMポートで MicroPython REPL が動作するデバイス全般に対応します。
+
+M5Stack Tab5 等 USB-Serial-JTAG 搭載機でのフリーズ対策として、以下を実装しています:
+- 64バイト単位の小チャンク送信とフラッシュによる USB-CDC バッファ溢れ防止
+- seek() + read() によるハンドシェイク型ファイル吸い出し（デバイスからの一気送信による詰まり防止）
+- USB制御線 (DTR/RTS) モード選択（USB-CDC標準 / DTR-RTS抑止）
+- 実行中プログラムの段階的 Ctrl-C 停止と gc.collect()
 """
 
 from __future__ import annotations
@@ -51,7 +57,9 @@ class MicroPythonRepl:
         self,
         port: str,
         baud: int = DEFAULT_MPY_BAUD,
-        timeout: float = 5.0,
+        timeout: float = 6.0,
+        safe_mode: bool = True,
+        dtr_rts_mode: str = "cdc",
         log_cb: Optional[LogCallback] = None,
     ) -> None:
         if serial is None:
@@ -59,6 +67,8 @@ class MicroPythonRepl:
         self.port = port
         self.baud = baud
         self.timeout = timeout
+        self.safe_mode = safe_mode
+        self.dtr_rts_mode = dtr_rts_mode
         self.log_cb = log_cb
         self._ser = None
 
@@ -68,12 +78,28 @@ class MicroPythonRepl:
         ser.baudrate = self.baud
         ser.timeout = 0.2
         ser.write_timeout = 5.0
-        # ESP32等でポートオープン時に意図せずリセットされるのを軽減
-        ser.dtr = False
-        ser.rts = False
+        ser.rtscts = False
+        ser.dsrdtr = False
+        ser.xonxoff = False
+
+        if self.dtr_rts_mode == "low":
+            ser.dtr = False
+            ser.rts = False
+        else:
+            # USB-Serial-JTAG / CDC では DTR=True にしないとデバイス側TXがブロックする場合がある
+            ser.dtr = True
+            ser.rts = True
+
         ser.open()
+        if self.dtr_rts_mode == "low":
+            ser.dtr = False
+            ser.rts = False
+        else:
+            ser.dtr = True
+            ser.rts = True
+
         self._ser = ser
-        time.sleep(0.15)
+        time.sleep(0.2)
 
     def close(self) -> None:
         if self._ser is not None:
@@ -118,26 +144,47 @@ class MicroPythonRepl:
             f"デバイス応答タイムアウト (期待終端: {ending!r}, 受信末尾: {bytes(buf[-120:])!r})"
         )
 
-    def stop_running_program(self, max_attempts: int = 12, interval: float = 0.25) -> bool:
-        """実行中のプログラムへ Ctrl-C (KeyboardInterrupt) を繰り返し送り、REPLプロンプトまで停止させる."""
+    def _write_chunked(self, data: bytes) -> None:
+        """USB-Serial-JTAG バッファ溢れを防ぐため小チャンクで送信する."""
         assert self._ser is not None
+        chunk_sz = 64 if self.safe_mode else 128
+        delay = 0.015 if self.safe_mode else 0.005
+        for i in range(0, len(data), chunk_sz):
+            self._ser.write(data[i : i + chunk_sz])
+            try:
+                self._ser.flush()
+            except Exception:
+                pass
+            time.sleep(delay)
+
+    def stop_running_program(
+        self, max_attempts: Optional[int] = None, interval: Optional[float] = None
+    ) -> bool:
+        """実行中のプログラムへ Ctrl-C (KeyboardInterrupt) を段階的に送り、REPLプロンプトまで停止させる."""
+        assert self._ser is not None
+        attempts = max_attempts if max_attempts is not None else (8 if self.safe_mode else 10)
+        wait_sec = interval if interval is not None else (0.4 if self.safe_mode else 0.25)
+
         if self.log_cb:
             self.log_cb("[MicroPython] 実行中のプログラムを停止しています (Ctrl-C)...\n")
 
         self._ser.reset_input_buffer()
         buf = bytearray()
 
-        for attempt in range(max_attempts):
-            # Ctrl-C を送信して実行中ループに割り込む
-            self._ser.write(b"\r\x03\x03")
-            deadline = time.monotonic() + interval
+        for attempt in range(attempts):
+            self._ser.write(b"\r\x03")
+            try:
+                self._ser.flush()
+            except Exception:
+                pass
+
+            deadline = time.monotonic() + wait_sec
             while time.monotonic() < deadline:
                 chunk = self._read_available()
                 if chunk:
                     buf.extend(chunk)
                     if b"\r\n>>> " in buf or buf.endswith(b">>> "):
-                        # 追加の出力を少し待ってバッファを掃除する
-                        time.sleep(0.1)
+                        time.sleep(0.15)
                         self._ser.reset_input_buffer()
                         if self.log_cb:
                             self.log_cb(
@@ -145,9 +192,8 @@ class MicroPythonRepl:
                             )
                         return True
                 else:
-                    time.sleep(0.01)
+                    time.sleep(0.015)
 
-        # プロンプト文字列が見えなかった場合も、念のためバッファを掃除して次段へ渡す
         self._ser.reset_input_buffer()
         if self.log_cb:
             self.log_cb("[MicroPython] プロンプト応答を確認しつつ Raw REPL へ移行します...\n")
@@ -160,21 +206,25 @@ class MicroPythonRepl:
         last_err: Optional[Exception] = None
         for retry in range(3):
             self._ser.reset_input_buffer()
-            # Raw REPL へ移行 (Ctrl-A)
             self._ser.write(b"\r\x01")
+            try:
+                self._ser.flush()
+            except Exception:
+                pass
             try:
                 data = self._read_until(b"raw REPL; CTRL-B to exit\r\n>", timeout=self.timeout)
                 if b"raw REPL; CTRL-B to exit" in data:
+                    if self.safe_mode:
+                        time.sleep(0.05)
                     return
             except MicroPythonError as exc:
                 last_err = exc
-                # まだユーザーコードが動いている可能性があるため再度 Ctrl-C を送る
                 if self.log_cb:
                     self.log_cb(
                         f"[MicroPython] Raw REPL 移行リトライ ({retry + 1}/3): Ctrl-C 再送信...\n"
                     )
-                self._ser.write(b"\r\x03\x03")
-                time.sleep(0.3)
+                self._ser.write(b"\r\x03")
+                time.sleep(0.4)
 
         raise MicroPythonError(
             f"Raw REPL に入れませんでした。実行中のプログラムが停止できないか、MicroPythonが動作していません。\n{last_err}"
@@ -185,21 +235,20 @@ class MicroPythonRepl:
             self._ser.write(b"\r\x02")
             time.sleep(0.05)
 
-    def exec_raw(self, code: str, timeout: float = 15.0) -> str:
+    def exec_raw(self, code: str, timeout: float = 20.0) -> str:
         """Raw REPL 上で Python コードを実行し stdout を返す."""
         assert self._ser is not None
-        data = code.encode("utf-8")
-        # バッファ溢れ防止のため256バイト単位で送信
-        for i in range(0, len(data), 256):
-            self._ser.write(data[i : i + 256])
-            time.sleep(0.005)
+        self._write_chunked(code.encode("utf-8"))
         self._ser.write(b"\x04")  # Ctrl-D で実行
+        try:
+            self._ser.flush()
+        except Exception:
+            pass
 
         ack = self._read_until(b"OK", timeout=timeout)
         if not ack.endswith(b"OK"):
             raise MicroPythonError(f"Raw REPL 実行開始応答異常: {ack!r}")
 
-        # 出力形式: <stdout>\x04<stderr>\x04>
         out_raw = self._read_until(b"\x04", timeout=timeout)
         err_raw = self._read_until(b"\x04>", timeout=timeout)
 
@@ -229,7 +278,7 @@ def normalize_remote_root(root: str) -> str:
 
 def _build_walk_code(remote_root: str) -> str:
     return (
-        "import os, json\n"
+        "import os, json, gc\n"
         f"_root = {remote_root!r}\n"
         "_res = []\n"
         "def _walk(d):\n"
@@ -248,6 +297,7 @@ def _build_walk_code(remote_root: str) -> str:
         "        if is_dir:\n"
         "            _walk(p)\n"
         "_walk(_root)\n"
+        "gc.collect()\n"
         "print(json.dumps(_res))\n"
     )
 
@@ -255,10 +305,14 @@ def _build_walk_code(remote_root: str) -> str:
 def stop_device_program(
     port: str,
     baud: int = DEFAULT_MPY_BAUD,
+    safe_mode: bool = True,
+    dtr_rts_mode: str = "cdc",
     log_cb: Optional[LogCallback] = None,
 ) -> bool:
     """デバイス上で動作中の MicroPython プログラムを Ctrl-C で停止させる."""
-    repl = MicroPythonRepl(port=port, baud=baud, log_cb=log_cb)
+    repl = MicroPythonRepl(
+        port=port, baud=baud, safe_mode=safe_mode, dtr_rts_mode=dtr_rts_mode, log_cb=log_cb
+    )
     repl.open()
     try:
         return repl.stop_running_program()
@@ -270,14 +324,18 @@ def list_remote_files(
     port: str,
     remote_root: str = "/",
     baud: int = DEFAULT_MPY_BAUD,
+    safe_mode: bool = True,
+    dtr_rts_mode: str = "cdc",
     log_cb: Optional[LogCallback] = None,
 ) -> List[RemoteEntry]:
     """実行中プログラムを停止し、デバイス上のファイル・ディレクトリ一覧を再帰取得する."""
     root = normalize_remote_root(remote_root)
     if log_cb:
         log_cb(f"[MicroPython] {port} ({baud} bps) へ接続し '{root}' をスキャン中...\n")
-    with MicroPythonRepl(port=port, baud=baud, log_cb=log_cb) as repl:
-        out = repl.exec_raw(_build_walk_code(root), timeout=20.0)
+    with MicroPythonRepl(
+        port=port, baud=baud, safe_mode=safe_mode, dtr_rts_mode=dtr_rts_mode, log_cb=log_cb
+    ) as repl:
+        out = repl.exec_raw(_build_walk_code(root), timeout=25.0)
     raw_list = json.loads(out.strip() or "[]")
     entries = [RemoteEntry(path=item[0], is_dir=bool(item[1]), size=int(item[2])) for item in raw_list]
     if log_cb:
@@ -297,22 +355,44 @@ def _rel_path_from_remote(remote_path: str, remote_root: str) -> Path:
     return Path(*[part for part in rel.split("/") if part and part not in (".", "..")])
 
 
-def _read_remote_file_bytes(repl: MicroPythonRepl, remote_path: str, chunk_size: int = 1024) -> bytes:
-    code = (
-        "import binascii\n"
-        f"with open({remote_path!r}, 'rb') as _f:\n"
-        "    while True:\n"
-        f"        _b = _f.read({chunk_size})\n"
-        "        if not _b:\n"
-        "            break\n"
-        "        print(binascii.b2a_base64(_b).decode('ascii').strip())\n"
-    )
-    out = repl.exec_raw(code, timeout=60.0)
+def _read_remote_file_bytes(
+    repl: MicroPythonRepl,
+    remote_path: str,
+    known_size: Optional[int] = None,
+    block_size: Optional[int] = None,
+) -> bytes:
+    """USB-Serial-JTAG バッファ詰まりを防ぐため、seek()+read() で分割ハンドシェイク受信する."""
+    step = block_size if block_size is not None else (2048 if repl.safe_mode else 4096)
+
+    if known_size == 0:
+        return b""
+
     chunks: List[bytes] = []
-    for line in out.splitlines():
-        s = line.strip()
-        if s:
-            chunks.append(base64.b64decode(s))
+    offset = 0
+    while True:
+        code = (
+            "import binascii\n"
+            f"with open({remote_path!r}, 'rb') as _f:\n"
+            f"    _f.seek({offset})\n"
+            f"    _b = _f.read({step})\n"
+            "print(binascii.b2a_base64(_b).decode('ascii').strip() if _b else '')\n"
+        )
+        out = repl.exec_raw(code, timeout=20.0).strip()
+        if not out:
+            break
+        decoded = base64.b64decode(out)
+        if not decoded:
+            break
+        chunks.append(decoded)
+        offset += len(decoded)
+        if len(decoded) < step:
+            break
+        if repl.safe_mode:
+            time.sleep(0.01)
+
+    if repl.safe_mode:
+        repl.exec_raw("import gc; gc.collect()\n", timeout=10.0)
+
     return b"".join(chunks)
 
 
@@ -330,21 +410,26 @@ def _ensure_remote_dirs(repl: MicroPythonRepl, remote_dir: str) -> None:
 
 
 def _write_remote_file_bytes(
-    repl: MicroPythonRepl, remote_path: str, data: bytes, chunk_size: int = 512
+    repl: MicroPythonRepl, remote_path: str, data: bytes, chunk_size: Optional[int] = None
 ) -> None:
+    step = chunk_size if chunk_size is not None else (256 if repl.safe_mode else 512)
+    repl.exec_raw(f"open({remote_path!r}, 'wb').close()\n", timeout=10.0)
     if not data:
-        repl.exec_raw(f"open({remote_path!r}, 'wb').close()\n", timeout=10.0)
         return
 
-    repl.exec_raw(f"open({remote_path!r}, 'wb').close()\n", timeout=10.0)
-    for i in range(0, len(data), chunk_size):
-        b64 = base64.b64encode(data[i : i + chunk_size]).decode("ascii")
+    for i in range(0, len(data), step):
+        b64 = base64.b64encode(data[i : i + step]).decode("ascii")
         code = (
             "import binascii\n"
             f"with open({remote_path!r}, 'ab') as _f:\n"
             f"    _f.write(binascii.a2b_base64({b64!r}))\n"
         )
         repl.exec_raw(code, timeout=20.0)
+        if repl.safe_mode:
+            time.sleep(0.01)
+
+    if repl.safe_mode:
+        repl.exec_raw("import gc; gc.collect()\n", timeout=10.0)
 
 
 def pull_folder(
@@ -352,11 +437,13 @@ def pull_folder(
     local_dir: Path,
     remote_root: str = "/",
     baud: int = DEFAULT_MPY_BAUD,
+    safe_mode: bool = True,
+    dtr_rts_mode: str = "cdc",
     log_cb: Optional[LogCallback] = None,
     progress_cb: Optional[ProgressCallback] = None,
     cancel_flag: Optional[Callable[[], bool]] = None,
 ) -> Tuple[bool, List[Path]]:
-    """実行中プログラムを停止し、MicroPython デバイスからフォルダ構造ごとローカルディレクトリへ吸い出す."""
+    """実行中プログラムを停止し、指定されたデバイス側フォルダをローカルディレクトリへ吸い出す."""
     root = normalize_remote_root(remote_root)
     local_dir.mkdir(parents=True, exist_ok=True)
     saved_files: List[Path] = []
@@ -366,8 +453,10 @@ def pull_folder(
     if progress_cb:
         progress_cb(0.0)
 
-    with MicroPythonRepl(port=port, baud=baud, log_cb=log_cb) as repl:
-        out = repl.exec_raw(_build_walk_code(root), timeout=20.0)
+    with MicroPythonRepl(
+        port=port, baud=baud, safe_mode=safe_mode, dtr_rts_mode=dtr_rts_mode, log_cb=log_cb
+    ) as repl:
+        out = repl.exec_raw(_build_walk_code(root), timeout=25.0)
         raw_list = json.loads(out.strip() or "[]")
         entries = [RemoteEntry(path=i[0], is_dir=bool(i[1]), size=int(i[2])) for i in raw_list]
 
@@ -382,7 +471,7 @@ def pull_folder(
         total = len(files)
         if total == 0:
             if log_cb:
-                log_cb("[情報] デバイス上に吸い出し対象のファイルが見つかりませんでした。\n")
+                log_cb(f"[情報] '{root}' 配下に吸い出し対象のファイルが見つかりませんでした。\n")
             if progress_cb:
                 progress_cb(100.0)
             return True, saved_files
@@ -397,7 +486,7 @@ def pull_folder(
             dst.parent.mkdir(parents=True, exist_ok=True)
             if log_cb:
                 log_cb(f"  [{idx}/{total}] 取得中: {entry.path} ({entry.size:,} bytes) -> {rel}\n")
-            data = _read_remote_file_bytes(repl, entry.path)
+            data = _read_remote_file_bytes(repl, entry.path, known_size=entry.size)
             dst.write_bytes(data)
             saved_files.append(dst)
             if progress_cb:
@@ -430,12 +519,14 @@ def push_folder(
     remote_root: str = "/",
     baud: int = DEFAULT_MPY_BAUD,
     soft_reset: bool = True,
+    safe_mode: bool = True,
+    dtr_rts_mode: str = "cdc",
     exclude_names: Optional[Iterable[str]] = None,
     log_cb: Optional[LogCallback] = None,
     progress_cb: Optional[ProgressCallback] = None,
     cancel_flag: Optional[Callable[[], bool]] = None,
 ) -> bool:
-    """実行中プログラムを停止し、ローカルフォルダ内のプログラム・データ一式を MicroPython デバイスへ書き込む."""
+    """実行中プログラムを停止し、ローカルフォルダ内のプログラム・データ一式を指定デバイスフォルダへ書き込む."""
     if not local_dir.is_dir():
         if log_cb:
             log_cb(f"[エラー] フォルダが存在しません: {local_dir}\n")
@@ -453,7 +544,9 @@ def push_folder(
     if progress_cb:
         progress_cb(0.0)
 
-    with MicroPythonRepl(port=port, baud=baud, log_cb=log_cb) as repl:
+    with MicroPythonRepl(
+        port=port, baud=baud, safe_mode=safe_mode, dtr_rts_mode=dtr_rts_mode, log_cb=log_cb
+    ) as repl:
         if root != "/":
             _ensure_remote_dirs(repl, root)
 

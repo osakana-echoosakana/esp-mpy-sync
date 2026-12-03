@@ -71,6 +71,8 @@ class M5TabFlasherApp:
         self.mpy_local_dir_var = tk.StringVar(value=default_mpy_dir)
         self.mpy_auto_push_var = tk.BooleanVar(value=False)
         self.mpy_soft_reset_var = tk.BooleanVar(value=True)
+        self.mpy_safe_mode_var = tk.BooleanVar(value=True)
+        self.mpy_dtr_mode_var = tk.StringVar(value="cdc")
 
         # フラッシュ吸い出し設定変数
         self.dump_addr_var = tk.StringVar(value="0x0")
@@ -206,13 +208,14 @@ class M5TabFlasherApp:
         top = ttk.Frame(tab)
         top.pack(fill=tk.X, pady=(0, 6))
 
-        ttk.Label(top, text="デバイス側ルート:").grid(row=0, column=0, sticky=tk.W, pady=2)
-        ttk.Combobox(
+        ttk.Label(top, text="対象フォルダ (デバイス側):").grid(row=0, column=0, sticky=tk.W, pady=2)
+        self.mpy_root_combo = ttk.Combobox(
             top,
             textvariable=self.mpy_root_var,
-            values=["/", "/flash", "/sd"],
-            width=14,
-        ).grid(row=0, column=1, sticky=tk.W, padx=(4, 14), pady=2)
+            values=["/", "/flash", "/flash/apps", "/flash/lib", "/sd"],
+            width=22,
+        )
+        self.mpy_root_combo.grid(row=0, column=1, sticky=tk.W, padx=(4, 14), pady=2)
 
         ttk.Label(top, text="REPLボーレート:").grid(row=0, column=2, sticky=tk.W, pady=2)
         ttk.Combobox(
@@ -251,6 +254,7 @@ class M5TabFlasherApp:
         self.mpy_tree.configure(yscrollcommand=sb.set)
         self.mpy_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.mpy_tree.bind("<<TreeviewSelect>>", self._on_mpy_tree_select)
 
         # オプション & 実行ボタン
         opts = ttk.Frame(tab)
@@ -262,9 +266,22 @@ class M5TabFlasherApp:
         ).pack(side=tk.LEFT, padx=(0, 18))
         ttk.Checkbutton(
             opts,
-            text="書き込み完了後にソフトリセットする (Ctrl-D)",
+            text="書き込み後にソフトリセット",
             variable=self.mpy_soft_reset_var,
-        ).pack(side=tk.LEFT)
+        ).pack(side=tk.LEFT, padx=(0, 14))
+        ttk.Checkbutton(
+            opts,
+            text="M5Tabフリーズ対策 (安全分割転送)",
+            variable=self.mpy_safe_mode_var,
+        ).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Label(opts, text="USB制御:").pack(side=tk.LEFT)
+        ttk.Combobox(
+            opts,
+            textvariable=self.mpy_dtr_mode_var,
+            values=["cdc", "low"],
+            width=5,
+            state="readonly",
+        ).pack(side=tk.LEFT, padx=(4, 0))
 
         btns = ttk.Frame(tab)
         btns.pack(fill=tk.X)
@@ -663,6 +680,20 @@ class M5TabFlasherApp:
     # ------------------------------------------------------------------
     # MicroPython フォルダ同期アクション
     # ------------------------------------------------------------------
+    def _on_mpy_tree_select(self, _event=None) -> None:
+        sel = self.mpy_tree.selection()
+        if not sel:
+            return
+        vals = self.mpy_tree.item(sel[0], "values")
+        if not vals:
+            return
+        path_str, kind = vals[0], vals[1]
+        if kind == "フォルダ":
+            self.mpy_root_var.set(path_str)
+        elif "/" in path_str:
+            parent = path_str.rsplit("/", 1)[0] or "/"
+            self.mpy_root_var.set(parent)
+
     def on_mpy_stop(self) -> None:
         port = self._get_selected_port()
         if not port:
@@ -671,7 +702,7 @@ class M5TabFlasherApp:
 
         def task() -> None:
             self.append_log(f"\n--- 実行中プログラム停止 ({port}) ---\n")
-            stop_device_program(port=port, baud=baud, log_cb=self.append_log)
+            stop_device_program(port=port, baud=baud, safe_mode=self.mpy_safe_mode_var.get(), dtr_rts_mode=self.mpy_dtr_mode_var.get(), log_cb=self.append_log)
 
         self._run_in_thread("プログラム停止中...", task)
 
@@ -684,7 +715,7 @@ class M5TabFlasherApp:
 
         def task() -> None:
             self.append_log(f"\n--- MicroPython ファイル一覧取得 ({port}, root={remote_root}) ---\n")
-            entries = list_remote_files(port=port, remote_root=remote_root, baud=baud, log_cb=self.append_log)
+            entries = list_remote_files(port=port, remote_root=remote_root, baud=baud, safe_mode=self.mpy_safe_mode_var.get(), dtr_rts_mode=self.mpy_dtr_mode_var.get(), log_cb=self.append_log)
 
             def _populate() -> None:
                 for item in self.mpy_tree.get_children():
@@ -715,6 +746,8 @@ class M5TabFlasherApp:
                 local_dir=local_dir,
                 remote_root=remote_root,
                 baud=baud,
+                safe_mode=self.mpy_safe_mode_var.get(),
+                dtr_rts_mode=self.mpy_dtr_mode_var.get(),
                 log_cb=self.append_log,
                 progress_cb=self.set_progress,
                 cancel_flag=lambda: self._cancel_requested,
@@ -760,6 +793,8 @@ class M5TabFlasherApp:
                 remote_root=remote_root,
                 baud=baud,
                 soft_reset=soft_reset,
+                safe_mode=self.mpy_safe_mode_var.get(),
+                dtr_rts_mode=self.mpy_dtr_mode_var.get(),
                 log_cb=self.append_log,
                 progress_cb=self.set_progress,
                 cancel_flag=lambda: self._cancel_requested,
