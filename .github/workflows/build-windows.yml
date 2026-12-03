@@ -1,0 +1,100 @@
+name: Build Windows Installer & EXE
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+  build-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build standalone EXE with PyInstaller
+        run: |
+          pyinstaller --noconfirm --clean --windowed --onefile `
+            --name M5TabFlasher `
+            --collect-all esptool `
+            --collect-all serial `
+            main.py
+
+      - name: Verify built EXE exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist\M5TabFlasher.exe")) {
+            Write-Error "dist\M5TabFlasher.exe was not created!"
+            exit 1
+          }
+          Get-Item "dist\M5TabFlasher.exe"
+
+      - name: Build Windows Installer with Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          } else {
+            $isccPath = $iscc.Source
+          }
+          & $isccPath "installer.iss"
+          Get-ChildItem "dist_installer"
+
+      - name: Upload Windows EXE & Installer Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: M5TabFlasher-Windows
+          path: |
+            dist/M5TabFlasher.exe
+            dist_installer/M5TabFlasher-Setup-*.exe
+
+      - name: Create GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $installer = (Get-ChildItem "dist_installer\M5TabFlasher-Setup-*.exe" | Select-Object -First 1).FullName
+          gh release create $tag `
+            $installer `
+            "dist\M5TabFlasher.exe" `
+            --title "M5Tab Flasher $tag" `
+            --notes "M5Stack Tab5 (ESP32-P4) COMポート接続フラッシュ吸い出し・焼き込み・Git/GitHub連携ツール`n`n- **M5TabFlasher-Setup-*.exe**: Windows用インストーラー（スタートメニュー登録・アンインストーラー付き）`n- **M5TabFlasher.exe**: インストール不要のポータブル版EXE"

@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+build/
+dist/
+dist_installer/
+*.spec
+m5tab_backups/
+.DS_Store
+Thumbs.db
