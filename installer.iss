@@ -1,8 +1,8 @@
-; Inno Setup Script for M5Tab Flasher & Git Sync
-#define MyAppName "M5Tab Flasher"
-#define MyAppVersion "1.0.0"
+; Inno Setup Script for ESP & MicroPython Sync
+#define MyAppName "ESP-MPy-Sync"
+#define MyAppVersion "2.0.0"
 #define MyAppPublisher "osakana-echoosakana"
-#define MyAppExeName "M5TabFlasher.exe"
+#define MyAppExeName "ESP-MPy-Sync.exe"
 
 [Setup]
 AppId={{8F5E3B2A-6C4D-4E8F-9A1B-7D2C5E8F1A04}
@@ -14,7 +14,7 @@ DefaultGroupName={#MyAppName}
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=dist_installer
-OutputBaseFilename=M5TabFlasher-Setup-{#MyAppVersion}
+OutputBaseFilename=ESP-MPy-Sync-Setup-{#MyAppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

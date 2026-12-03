@@ -51,7 +51,7 @@ jobs:
       - name: Build standalone EXE with PyInstaller
         run: |
           pyinstaller --noconfirm --clean --windowed --onefile `
-            --name M5TabFlasher `
+            --name ESP-MPy-Sync `
             --collect-all esptool `
             --collect-all serial `
             main.py
@@ -59,11 +59,11 @@ jobs:
       - name: Verify built EXE exists
         shell: pwsh
         run: |
-          if (-not (Test-Path "dist\M5TabFlasher.exe")) {
-            Write-Error "dist\M5TabFlasher.exe was not created!"
+          if (-not (Test-Path "dist\ESP-MPy-Sync.exe")) {
+            Write-Error "dist\ESP-MPy-Sync.exe was not created!"
             exit 1
           }
-          Get-Item "dist\M5TabFlasher.exe"
+          Get-Item "dist\ESP-MPy-Sync.exe"
 
       - name: Build Windows Installer with Inno Setup
         shell: pwsh
@@ -80,10 +80,10 @@ jobs:
       - name: Upload Windows EXE & Installer Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: M5TabFlasher-Windows
+          name: ESP-MPy-Sync-Windows
           path: |
-            dist/M5TabFlasher.exe
-            dist_installer/M5TabFlasher-Setup-*.exe
+            dist/ESP-MPy-Sync.exe
+            dist_installer/ESP-MPy-Sync-Setup-*.exe
 
       - name: Create GitHub Release on version tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -92,9 +92,9 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          $installer = (Get-ChildItem "dist_installer\M5TabFlasher-Setup-*.exe" | Select-Object -First 1).FullName
+          $installer = (Get-ChildItem "dist_installer\ESP-MPy-Sync-Setup-*.exe" | Select-Object -First 1).FullName
           gh release create $tag `
             $installer `
-            "dist\M5TabFlasher.exe" `
-            --title "M5Tab Flasher $tag" `
-            --notes "M5Stack Tab5 (ESP32-P4) COMポート接続フラッシュ吸い出し・焼き込み・Git/GitHub連携ツール`n`n- **M5TabFlasher-Setup-*.exe**: Windows用インストーラー（スタートメニュー登録・アンインストーラー付き）`n- **M5TabFlasher.exe**: インストール不要のポータブル版EXE"
+            "dist\ESP-MPy-Sync.exe" `
+            --title "ESP-MPy-Sync $tag" `
+            --notes "M5Stack Tab5 / ESP32系 / MicroPython デバイス向け COMポート フォルダ同期・フラッシュ管理・Git/GitHub連携ツール`n`n- **ESP-MPy-Sync-Setup-*.exe**: Windows用インストーラー（スタートメニュー登録・アンインストーラー付き）`n- **ESP-MPy-Sync.exe**: インストール不要のポータブル版EXE"

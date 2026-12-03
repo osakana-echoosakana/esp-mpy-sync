@@ -1,7 +1,8 @@
-"""コアロジック（esptoolラッパー・圧縮/展開・Gitラッパー）のユニットテスト."""
+"""コアロジック（esptoolラッパー・MicroPythonフォルダ同期・Gitラッパー）のユニットテスト."""
 
 from __future__ import annotations
 
+import base64
 import json
 import subprocess
 import tempfile
@@ -11,6 +12,7 @@ from unittest import mock
 
 from m5tab_tool import esptool_wrapper as ew
 from m5tab_tool import git_manager as gm
+from m5tab_tool import micropython_sync as mpy
 
 
 class TestEsptoolWrapper(unittest.TestCase):
@@ -25,14 +27,14 @@ class TestEsptoolWrapper(unittest.TestCase):
         cmd = ew.build_base_command(port="COM5", python_exe="python")
         self.assertEqual(
             cmd,
-            ["python", "-m", "esptool", "--chip", "esp32p4", "--port", "COM5", "--baud", "921600"],
+            ["python", "-m", "esptool", "--port", "COM5", "--baud", "460800"],
         )
 
-    def test_build_base_command_auto_chip(self) -> None:
-        cmd = ew.build_base_command(port="COM3", chip="auto", baud=460800, python_exe="python")
+    def test_build_base_command_specific_chip(self) -> None:
+        cmd = ew.build_base_command(port="COM3", chip="esp32p4", baud=921600, python_exe="python")
         self.assertEqual(
             cmd,
-            ["python", "-m", "esptool", "--port", "COM3", "--baud", "460800"],
+            ["python", "-m", "esptool", "--chip", "esp32p4", "--port", "COM3", "--baud", "921600"],
         )
 
     def test_gzip_roundtrip_and_sha256(self) -> None:
@@ -65,6 +67,7 @@ class TestEsptoolWrapper(unittest.TestCase):
                     port="COM5",
                     output_dir=out_dir,
                     filename="test_backup",
+                    chip="esp32p4",
                     compress=True,
                     memo="unit test",
                 )
@@ -102,6 +105,109 @@ class TestEsptoolWrapper(unittest.TestCase):
             self.assertTrue(captured["exists_during_run"])
             self.assertIn("write-flash", captured["cmd"])
             self.assertTrue(captured["cmd"][-1].endswith("fw.bin"))
+
+
+class TestMicroPythonSync(unittest.TestCase):
+    def test_normalize_remote_root(self) -> None:
+        self.assertEqual(mpy.normalize_remote_root(""), "/")
+        self.assertEqual(mpy.normalize_remote_root("/"), "/")
+        self.assertEqual(mpy.normalize_remote_root("flash/"), "/flash")
+        self.assertEqual(mpy.normalize_remote_root("/flash/apps/"), "/flash/apps")
+
+    def test_collect_local_files_excludes_git(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "main.py").write_text("print('hi')\n", encoding="utf-8")
+            (root / "lib").mkdir()
+            (root / "lib" / "sensor.py").write_text("x = 1\n", encoding="utf-8")
+            (root / ".git").mkdir()
+            (root / ".git" / "config").write_text("secret\n", encoding="utf-8")
+            (root / "__pycache__").mkdir()
+            (root / "__pycache__" / "a.pyc").write_bytes(b"123")
+
+            files = mpy.collect_local_files(root)
+            rels = [f.relative_to(root).as_posix() for f in files]
+            self.assertEqual(rels, ["lib/sensor.py", "main.py"])
+
+    def test_pull_folder_mocked(self) -> None:
+        fake_fs = {
+            "/flash/main.py": b"print('hello M5Tab')\n",
+            "/flash/apps/demo.py": b"def run():\n    pass\n",
+        }
+        walk_json = json.dumps(
+            [
+                ["/flash/apps", True, 0],
+                ["/flash/apps/demo.py", False, len(fake_fs["/flash/apps/demo.py"])],
+                ["/flash/main.py", False, len(fake_fs["/flash/main.py"])],
+            ]
+        )
+
+        class FakeRepl:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                pass
+
+            def exec_raw(self, code: str, timeout: float = 15.0) -> str:
+                if "os.listdir" in code:
+                    return walk_json
+                for path, content in fake_fs.items():
+                    if repr(path) in code:
+                        return base64.b64encode(content).decode("ascii") + "\n"
+                return ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "pulled"
+            with mock.patch.object(mpy, "MicroPythonRepl", FakeRepl):
+                ok, saved = mpy.pull_folder(port="COM5", local_dir=out_dir, remote_root="/flash")
+
+            self.assertTrue(ok)
+            self.assertEqual(len(saved), 2)
+            self.assertEqual((out_dir / "main.py").read_bytes(), fake_fs["/flash/main.py"])
+            self.assertEqual((out_dir / "apps" / "demo.py").read_bytes(), fake_fs["/flash/apps/demo.py"])
+
+    def test_push_folder_mocked(self) -> None:
+        written = {}
+
+        class FakeRepl:
+            def __init__(self, *args, **kwargs):
+                self.reset_called = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                pass
+
+            def exec_raw(self, code: str, timeout: float = 15.0) -> str:
+                if "open(" in code and "'wb'" in code:
+                    path = code.split("open(", 1)[1].split(",", 1)[0].strip().strip("'\"")
+                    written[path] = bytearray()
+                elif "a2b_base64(" in code:
+                    path = code.split("open(", 1)[1].split(",", 1)[0].strip().strip("'\"")
+                    b64 = code.split("a2b_base64(", 1)[1].split(")", 1)[0].strip().strip("'\"")
+                    written[path].extend(base64.b64decode(b64))
+                return ""
+
+            def soft_reset(self) -> None:
+                self.reset_called = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src_dir = Path(tmp) / "src"
+            (src_dir / "lib").mkdir(parents=True)
+            (src_dir / "main.py").write_bytes(b"print('ok')\n")
+            (src_dir / "lib" / "util.py").write_bytes(b"VAL = 42\n")
+
+            with mock.patch.object(mpy, "MicroPythonRepl", FakeRepl):
+                ok = mpy.push_folder(port="COM5", local_dir=src_dir, remote_root="/")
+
+            self.assertTrue(ok)
+            self.assertEqual(bytes(written["/main.py"]), b"print('ok')\n")
+            self.assertEqual(bytes(written["/lib/util.py"]), b"VAL = 42\n")
 
 
 class TestGitManager(unittest.TestCase):

@@ -1,4 +1,4 @@
-"""COMポート検出および esptool ラッパー（M5Stack Tab5 / ESP32-P4 対応）."""
+"""COMポート検出および esptool ラッパー（ESP32系全般 / M5Stack Tab5 対応）."""
 
 from __future__ import annotations
 
@@ -24,16 +24,30 @@ except ImportError:
 LogCallback = Callable[[str], None]
 ProgressCallback = Callable[[Optional[float]], None]
 
-# M5Stack Tab5 デフォルト設定
-DEFAULT_CHIP = "esp32p4"
-DEFAULT_BAUD = 921600
+# デフォルト設定（ESP32系全般に自動対応）
+DEFAULT_CHIP = "auto"
+DEFAULT_BAUD = 460800
 DEFAULT_FLASH_SIZE_HEX = "0x1000000"  # 16 MB
 DEFAULT_FLASH_SIZE_BYTES = 16 * 1024 * 1024
 
-# ESP32-P4 標準オフセット
-ESP32P4_OFFSETS = {
-    "full": ("0x0", "0x1000000", "フルフラッシュ (16MB: 0x0 - 0x1000000)"),
-    "bootloader": ("0x2000", "0x6000", "Bootloader (0x2000, 24KB)"),
+SUPPORTED_CHIPS = [
+    "auto",
+    "esp32p4",
+    "esp32",
+    "esp32s3",
+    "esp32s2",
+    "esp32c3",
+    "esp32c6",
+    "esp32h2",
+]
+
+# フラッシュ吸い出しプリセット
+FLASH_PRESETS = {
+    "full_16mb": ("0x0", "0x1000000", "フルフラッシュ 16MB (M5Stack Tab5 / 16MB ESP32等)"),
+    "full_8mb": ("0x0", "0x800000", "フルフラッシュ 8MB (ESP32-S3 8MB等)"),
+    "full_4mb": ("0x0", "0x400000", "フルフラッシュ 4MB (標準 ESP32 / C3 / C6等)"),
+    "bootloader_p4": ("0x2000", "0x6000", "Bootloader ESP32-P4 (0x2000, 24KB)"),
+    "bootloader_esp32": ("0x1000", "0x7000", "Bootloader ESP32 (0x1000, 28KB)"),
     "partition": ("0x8000", "0x1000", "Partition Table (0x8000, 4KB)"),
     "nvs": ("0x9000", "0x6000", "NVS設定領域 (0x9000, 24KB)"),
     "app": ("0x10000", "0x400000", "メインアプリ領域例 (0x10000, 4MB)"),
@@ -73,7 +87,18 @@ def list_serial_ports() -> List[PortInfo]:
             0
             if any(
                 k in desc
-                for k in ("esp", "jtag", "cp210", "ch340", "ch9102", "usb serial", "303a")
+                for k in (
+                    "esp",
+                    "jtag",
+                    "cp210",
+                    "ch340",
+                    "ch9102",
+                    "usb serial",
+                    "303a",
+                    "pico",
+                    "micropython",
+                    "2e8a",
+                )
             )
             else 1
         )
@@ -212,7 +237,7 @@ def check_connection(
     baud: int = DEFAULT_BAUD,
     log_cb: Optional[LogCallback] = None,
 ) -> Tuple[bool, str]:
-    """flash_id を実行して M5Stack Tab5 とのCOM接続を確認する."""
+    """flash_id を実行して ESP32 系デバイスとのCOM接続を確認する."""
     major = detect_esptool_major_version()
     cmd = build_base_command(port=port, chip=chip, baud=baud)
     cmd.append(_cmd_name("flash_id", major))
@@ -234,11 +259,11 @@ def dump_flash(
     progress_cb: Optional[ProgressCallback] = None,
     cancel_flag: Optional[Callable[[], bool]] = None,
 ) -> Tuple[bool, Optional[Path], Optional[Path]]:
-    """M5Stack Tab5 からフラッシュデータを吸い出し、メタデータJSONとともに保存する."""
+    """ESP32系デバイスからフラッシュデータを吸い出し、メタデータJSONとともに保存する."""
     output_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     if not filename:
-        base_name = f"m5tab5_{chip}_{address}_{timestamp}.bin"
+        base_name = f"esp_{chip}_{address}_{timestamp}.bin"
     else:
         base_name = filename if filename.endswith(".bin") else f"{filename}.bin"
 
@@ -269,7 +294,6 @@ def dump_flash(
             log_cb(f"[圧縮完了] {final_path.stat().st_size:,} bytes ({ratio:.1f}%)\n")
 
     meta = {
-        "device": "M5Stack Tab5",
         "chip": chip,
         "port": port,
         "baud": baud,
@@ -303,10 +327,7 @@ def flash_firmware(
     progress_cb: Optional[ProgressCallback] = None,
     cancel_flag: Optional[Callable[[], bool]] = None,
 ) -> bool:
-    """指定された (offset, file_path) のリストを M5Stack Tab5 へ焼き込む.
-
-    `.bin.gz` ファイルが指定された場合は自動的に一時展開してから書き込む。
-    """
+    """指定された (offset, file_path) のリストを ESP32 系デバイスへ焼き込む."""
     if not file_entries:
         if log_cb:
             log_cb("[エラー] 書き込むファイルが指定されていません。\n")
@@ -323,7 +344,7 @@ def flash_firmware(
                 return False
             if path.suffix.lower() == ".gz":
                 if temp_dir is None:
-                    temp_dir = tempfile.mkdtemp(prefix="m5tab_flash_")
+                    temp_dir = tempfile.mkdtemp(prefix="esp_mpy_flash_")
                 extracted = Path(temp_dir) / path.stem
                 if log_cb:
                     log_cb(f"[展開] gzip展開中: {path.name} -> {extracted.name}\n")
