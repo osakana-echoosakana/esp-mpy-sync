@@ -3,11 +3,11 @@
 M5Stack Tab5 (ESP32-P4 / UIFlow2 / MicroPython)、ESP32、ESP32-S3、ESP32-C3、ESP32-C6、
 Raspberry Pi Pico など、COMポートで MicroPython REPL が動作するデバイス全般に対応します。
 
-M5Stack Tab5 等 USB-Serial-JTAG 搭載機でのフリーズ対策として、以下を実装しています:
-- 64バイト単位の小チャンク送信とフラッシュによる USB-CDC バッファ溢れ防止
-- seek() + read() によるハンドシェイク型ファイル吸い出し（デバイスからの一気送信による詰まり防止）
-- USB制御線 (DTR/RTS) モード選択（USB-CDC標準 / DTR-RTS抑止）
-- 実行中プログラムの段階的 Ctrl-C 停止と gc.collect()
+M5Stack Tab5 等でのフリーズ対策:
+- stop_mode="auto": まず改行(\\r\\n)でREPLが既に待機中か確認し、不要なCtrl-Cを送らない。
+  動作中だった場合のみ Ctrl-C を1回送信して長めに待機し、連打によるハングを防止。
+- stop_mode="none": Ctrl-C を一切送信せずに Raw REPL へ移行。
+- 64バイト小チャンク送信 & seek()+read() 分割ハンドシェイク受信。
 """
 
 from __future__ import annotations
@@ -60,6 +60,7 @@ class MicroPythonRepl:
         timeout: float = 6.0,
         safe_mode: bool = True,
         dtr_rts_mode: str = "cdc",
+        stop_mode: str = "auto",
         log_cb: Optional[LogCallback] = None,
     ) -> None:
         if serial is None:
@@ -69,6 +70,7 @@ class MicroPythonRepl:
         self.timeout = timeout
         self.safe_mode = safe_mode
         self.dtr_rts_mode = dtr_rts_mode
+        self.stop_mode = stop_mode  # "auto" | "none" | "force"
         self.log_cb = log_cb
         self._ser = None
 
@@ -86,7 +88,6 @@ class MicroPythonRepl:
             ser.dtr = False
             ser.rts = False
         else:
-            # USB-Serial-JTAG / CDC では DTR=True にしないとデバイス側TXがブロックする場合がある
             ser.dtr = True
             ser.rts = True
 
@@ -144,6 +145,23 @@ class MicroPythonRepl:
             f"デバイス応答タイムアウト (期待終端: {ending!r}, 受信末尾: {bytes(buf[-120:])!r})"
         )
 
+    def _wait_for_prompt(self, wait_sec: float) -> bool:
+        """一定時間内に >>> プロンプトが返ってくるか確認する."""
+        assert self._ser is not None
+        buf = bytearray()
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
+            chunk = self._read_available()
+            if chunk:
+                buf.extend(chunk)
+                if b">>> " in buf or buf.rstrip().endswith(b">>>"):
+                    time.sleep(0.1)
+                    self._ser.reset_input_buffer()
+                    return True
+            else:
+                time.sleep(0.015)
+        return False
+
     def _write_chunked(self, data: bytes) -> None:
         """USB-Serial-JTAG バッファ溢れを防ぐため小チャンクで送信する."""
         assert self._ser is not None
@@ -160,43 +178,59 @@ class MicroPythonRepl:
     def stop_running_program(
         self, max_attempts: Optional[int] = None, interval: Optional[float] = None
     ) -> bool:
-        """実行中のプログラムへ Ctrl-C (KeyboardInterrupt) を段階的に送り、REPLプロンプトまで停止させる."""
+        """stop_mode に応じて安全に実行中プログラムを停止させる."""
         assert self._ser is not None
-        attempts = max_attempts if max_attempts is not None else (8 if self.safe_mode else 10)
-        wait_sec = interval if interval is not None else (0.4 if self.safe_mode else 0.25)
+
+        if self.stop_mode == "none":
+            if self.log_cb:
+                self.log_cb("[MicroPython] Ctrl-C をスキップしてそのまま接続します。\n")
+            self._ser.reset_input_buffer()
+            return True
+
+        # まず改行だけで既に REPL が待機中か確認する（無用な Ctrl-C によるフリーズを回避）
+        self._ser.reset_input_buffer()
+        self._ser.write(b"\r\n")
+        try:
+            self._ser.flush()
+        except Exception:
+            pass
+
+        if self._wait_for_prompt(0.45):
+            if self.log_cb:
+                self.log_cb("[MicroPython] すでに REPL 待機中のため Ctrl-C をスキップしました。\n")
+            return True
+
+        if self.stop_mode == "auto":
+            # 安全モード: 連打せず Ctrl-C を1回だけ送って長めに待つ（最大2回まで）
+            attempts = max_attempts if max_attempts is not None else 2
+            wait_sec = interval if interval is not None else 1.8
+        else:
+            # 強制連打モード
+            attempts = max_attempts if max_attempts is not None else 8
+            wait_sec = interval if interval is not None else 0.3
 
         if self.log_cb:
-            self.log_cb("[MicroPython] 実行中のプログラムを停止しています (Ctrl-C)...\n")
-
-        self._ser.reset_input_buffer()
-        buf = bytearray()
+            self.log_cb(
+                f"[MicroPython] 実行中のプログラムを停止しています (mode={self.stop_mode})...\n"
+            )
 
         for attempt in range(attempts):
-            self._ser.write(b"\r\x03")
+            self._ser.write(b"\x03")
             try:
                 self._ser.flush()
             except Exception:
                 pass
 
-            deadline = time.monotonic() + wait_sec
-            while time.monotonic() < deadline:
-                chunk = self._read_available()
-                if chunk:
-                    buf.extend(chunk)
-                    if b"\r\n>>> " in buf or buf.endswith(b">>> "):
-                        time.sleep(0.15)
-                        self._ser.reset_input_buffer()
-                        if self.log_cb:
-                            self.log_cb(
-                                f"[MicroPython] プログラムを停止しました (試行 {attempt + 1} 回)。\n"
-                            )
-                        return True
-                else:
-                    time.sleep(0.015)
+            if self._wait_for_prompt(wait_sec):
+                if self.log_cb:
+                    self.log_cb(
+                        f"[MicroPython] プログラムを停止しました (Ctrl-C {attempt + 1} 回)。\n"
+                    )
+                return True
 
         self._ser.reset_input_buffer()
         if self.log_cb:
-            self.log_cb("[MicroPython] プロンプト応答を確認しつつ Raw REPL へ移行します...\n")
+            self.log_cb("[MicroPython] プロンプト応答なし、Raw REPL への移行を試みます...\n")
         return False
 
     def enter_raw_repl(self) -> None:
@@ -204,7 +238,7 @@ class MicroPythonRepl:
         self.stop_running_program()
 
         last_err: Optional[Exception] = None
-        for retry in range(3):
+        for retry in range(2):
             self._ser.reset_input_buffer()
             self._ser.write(b"\r\x01")
             try:
@@ -220,14 +254,13 @@ class MicroPythonRepl:
             except MicroPythonError as exc:
                 last_err = exc
                 if self.log_cb:
-                    self.log_cb(
-                        f"[MicroPython] Raw REPL 移行リトライ ({retry + 1}/3): Ctrl-C 再送信...\n"
-                    )
-                self._ser.write(b"\r\x03")
-                time.sleep(0.4)
+                    self.log_cb(f"[MicroPython] Raw REPL 移行リトライ ({retry + 1}/2)...\n")
+                if self.stop_mode == "force":
+                    self._ser.write(b"\x03")
+                time.sleep(0.5)
 
         raise MicroPythonError(
-            f"Raw REPL に入れませんでした。実行中のプログラムが停止できないか、MicroPythonが動作していません。\n{last_err}"
+            f"Raw REPL に入れませんでした。Ctrl-C 送信を 'none' に切り替えるか、デバイスを再起動してください。\n{last_err}"
         )
 
     def exit_raw_repl(self) -> None:
@@ -307,11 +340,17 @@ def stop_device_program(
     baud: int = DEFAULT_MPY_BAUD,
     safe_mode: bool = True,
     dtr_rts_mode: str = "cdc",
+    stop_mode: str = "auto",
     log_cb: Optional[LogCallback] = None,
 ) -> bool:
-    """デバイス上で動作中の MicroPython プログラムを Ctrl-C で停止させる."""
+    """デバイス上で動作中の MicroPython プログラムを停止させる."""
     repl = MicroPythonRepl(
-        port=port, baud=baud, safe_mode=safe_mode, dtr_rts_mode=dtr_rts_mode, log_cb=log_cb
+        port=port,
+        baud=baud,
+        safe_mode=safe_mode,
+        dtr_rts_mode=dtr_rts_mode,
+        stop_mode=stop_mode,
+        log_cb=log_cb,
     )
     repl.open()
     try:
@@ -326,14 +365,20 @@ def list_remote_files(
     baud: int = DEFAULT_MPY_BAUD,
     safe_mode: bool = True,
     dtr_rts_mode: str = "cdc",
+    stop_mode: str = "auto",
     log_cb: Optional[LogCallback] = None,
 ) -> List[RemoteEntry]:
-    """実行中プログラムを停止し、デバイス上のファイル・ディレクトリ一覧を再帰取得する."""
+    """デバイス上のファイル・ディレクトリ一覧を再帰取得する."""
     root = normalize_remote_root(remote_root)
     if log_cb:
         log_cb(f"[MicroPython] {port} ({baud} bps) へ接続し '{root}' をスキャン中...\n")
     with MicroPythonRepl(
-        port=port, baud=baud, safe_mode=safe_mode, dtr_rts_mode=dtr_rts_mode, log_cb=log_cb
+        port=port,
+        baud=baud,
+        safe_mode=safe_mode,
+        dtr_rts_mode=dtr_rts_mode,
+        stop_mode=stop_mode,
+        log_cb=log_cb,
     ) as repl:
         out = repl.exec_raw(_build_walk_code(root), timeout=25.0)
     raw_list = json.loads(out.strip() or "[]")
@@ -439,11 +484,12 @@ def pull_folder(
     baud: int = DEFAULT_MPY_BAUD,
     safe_mode: bool = True,
     dtr_rts_mode: str = "cdc",
+    stop_mode: str = "auto",
     log_cb: Optional[LogCallback] = None,
     progress_cb: Optional[ProgressCallback] = None,
     cancel_flag: Optional[Callable[[], bool]] = None,
 ) -> Tuple[bool, List[Path]]:
-    """実行中プログラムを停止し、指定されたデバイス側フォルダをローカルディレクトリへ吸い出す."""
+    """指定されたデバイス側フォルダをローカルディレクトリへ吸い出す."""
     root = normalize_remote_root(remote_root)
     local_dir.mkdir(parents=True, exist_ok=True)
     saved_files: List[Path] = []
@@ -454,7 +500,12 @@ def pull_folder(
         progress_cb(0.0)
 
     with MicroPythonRepl(
-        port=port, baud=baud, safe_mode=safe_mode, dtr_rts_mode=dtr_rts_mode, log_cb=log_cb
+        port=port,
+        baud=baud,
+        safe_mode=safe_mode,
+        dtr_rts_mode=dtr_rts_mode,
+        stop_mode=stop_mode,
+        log_cb=log_cb,
     ) as repl:
         out = repl.exec_raw(_build_walk_code(root), timeout=25.0)
         raw_list = json.loads(out.strip() or "[]")
@@ -521,12 +572,13 @@ def push_folder(
     soft_reset: bool = True,
     safe_mode: bool = True,
     dtr_rts_mode: str = "cdc",
+    stop_mode: str = "auto",
     exclude_names: Optional[Iterable[str]] = None,
     log_cb: Optional[LogCallback] = None,
     progress_cb: Optional[ProgressCallback] = None,
     cancel_flag: Optional[Callable[[], bool]] = None,
 ) -> bool:
-    """実行中プログラムを停止し、ローカルフォルダ内のプログラム・データ一式を指定デバイスフォルダへ書き込む."""
+    """ローカルフォルダ内のプログラム・データ一式を指定デバイスフォルダへ書き込む."""
     if not local_dir.is_dir():
         if log_cb:
             log_cb(f"[エラー] フォルダが存在しません: {local_dir}\n")
@@ -545,7 +597,12 @@ def push_folder(
         progress_cb(0.0)
 
     with MicroPythonRepl(
-        port=port, baud=baud, safe_mode=safe_mode, dtr_rts_mode=dtr_rts_mode, log_cb=log_cb
+        port=port,
+        baud=baud,
+        safe_mode=safe_mode,
+        dtr_rts_mode=dtr_rts_mode,
+        stop_mode=stop_mode,
+        log_cb=log_cb,
     ) as repl:
         if root != "/":
             _ensure_remote_dirs(repl, root)

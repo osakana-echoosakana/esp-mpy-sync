@@ -219,34 +219,71 @@ class TestMicroPythonSync(unittest.TestCase):
             self.assertEqual(bytes(written["/main.py"]), b"print('ok')\n")
             self.assertEqual(bytes(written["/lib/util.py"]), b"VAL = 42\n")
 
-    def test_stop_running_program_sends_ctrl_c_until_prompt(self) -> None:
+    def test_stop_running_program_skips_ctrl_c_when_prompt_ready(self) -> None:
         class FakeSerial:
             def __init__(self) -> None:
                 self.writes = []
-                self._chunks = [b"loop running...\r\n", b"KeyboardInterrupt:\r\n>>> "]
+                self._chunks = [b"\r\n>>> "]
 
             @property
             def in_waiting(self) -> int:
                 return len(self._chunks[0]) if self._chunks else 0
 
             def read(self, n: int = 1) -> bytes:
-                if self._chunks:
-                    return self._chunks.pop(0)
-                return b""
+                return self._chunks.pop(0) if self._chunks else b""
 
             def write(self, data: bytes) -> int:
                 self.writes.append(data)
                 return len(data)
 
+            def flush(self) -> None:
+                pass
+
             def reset_input_buffer(self) -> None:
                 pass
 
         with mock.patch.object(mpy, "serial", object()):
-            repl = mpy.MicroPythonRepl(port="COM5")
+            repl = mpy.MicroPythonRepl(port="COM5", stop_mode="auto")
             repl._ser = FakeSerial()
-            stopped = repl.stop_running_program(max_attempts=5, interval=0.05)
+            stopped = repl.stop_running_program()
         self.assertTrue(stopped)
-        self.assertTrue(any(b"\x03" in w for w in repl._ser.writes))
+        self.assertFalse(any(b"\x03" in w for w in repl._ser.writes))
+
+    def test_stop_running_program_sends_single_ctrl_c_when_busy(self) -> None:
+        class FakeSerial:
+            def __init__(self) -> None:
+                self.writes = []
+                self._sent_ctrl_c = False
+
+            @property
+            def in_waiting(self) -> int:
+                return 4 if self._sent_ctrl_c else 0
+
+            def read(self, n: int = 1) -> bytes:
+                if self._sent_ctrl_c:
+                    self._sent_ctrl_c = False
+                    return b">>> "
+                return b""
+
+            def write(self, data: bytes) -> int:
+                self.writes.append(data)
+                if b"\x03" in data:
+                    self._sent_ctrl_c = True
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def reset_input_buffer(self) -> None:
+                pass
+
+        with mock.patch.object(mpy, "serial", object()):
+            repl = mpy.MicroPythonRepl(port="COM5", stop_mode="auto")
+            repl._ser = FakeSerial()
+            with mock.patch.object(repl, "_wait_for_prompt", side_effect=[False, True]):
+                stopped = repl.stop_running_program(max_attempts=2, interval=0.05)
+        self.assertTrue(stopped)
+        self.assertEqual(sum(w.count(b"\x03") for w in repl._ser.writes), 1)
 
 
 class TestGitManager(unittest.TestCase):

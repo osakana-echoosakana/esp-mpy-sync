@@ -73,6 +73,7 @@ class M5TabFlasherApp:
         self.mpy_soft_reset_var = tk.BooleanVar(value=True)
         self.mpy_safe_mode_var = tk.BooleanVar(value=True)
         self.mpy_dtr_mode_var = tk.StringVar(value="cdc")
+        self.mpy_stop_mode_var = tk.StringVar(value="auto")
 
         # フラッシュ吸い出し設定変数
         self.dump_addr_var = tk.StringVar(value="0x0")
@@ -280,6 +281,14 @@ class M5TabFlasherApp:
             textvariable=self.mpy_dtr_mode_var,
             values=["cdc", "low"],
             width=5,
+            state="readonly",
+        ).pack(side=tk.LEFT, padx=(4, 12))
+        ttk.Label(opts, text="停止方式:").pack(side=tk.LEFT)
+        ttk.Combobox(
+            opts,
+            textvariable=self.mpy_stop_mode_var,
+            values=["auto", "none", "force"],
+            width=6,
             state="readonly",
         ).pack(side=tk.LEFT, padx=(4, 0))
 
@@ -702,7 +711,7 @@ class M5TabFlasherApp:
 
         def task() -> None:
             self.append_log(f"\n--- 実行中プログラム停止 ({port}) ---\n")
-            stop_device_program(port=port, baud=baud, safe_mode=self.mpy_safe_mode_var.get(), dtr_rts_mode=self.mpy_dtr_mode_var.get(), log_cb=self.append_log)
+            stop_device_program(port=port, baud=baud, safe_mode=self.mpy_safe_mode_var.get(), dtr_rts_mode=self.mpy_dtr_mode_var.get(), stop_mode=self.mpy_stop_mode_var.get(), log_cb=self.append_log)
 
         self._run_in_thread("プログラム停止中...", task)
 
@@ -715,7 +724,7 @@ class M5TabFlasherApp:
 
         def task() -> None:
             self.append_log(f"\n--- MicroPython ファイル一覧取得 ({port}, root={remote_root}) ---\n")
-            entries = list_remote_files(port=port, remote_root=remote_root, baud=baud, safe_mode=self.mpy_safe_mode_var.get(), dtr_rts_mode=self.mpy_dtr_mode_var.get(), log_cb=self.append_log)
+            entries = list_remote_files(port=port, remote_root=remote_root, baud=baud, safe_mode=self.mpy_safe_mode_var.get(), dtr_rts_mode=self.mpy_dtr_mode_var.get(), stop_mode=self.mpy_stop_mode_var.get(), log_cb=self.append_log)
 
             def _populate() -> None:
                 for item in self.mpy_tree.get_children():
@@ -748,6 +757,7 @@ class M5TabFlasherApp:
                 baud=baud,
                 safe_mode=self.mpy_safe_mode_var.get(),
                 dtr_rts_mode=self.mpy_dtr_mode_var.get(),
+                stop_mode=self.mpy_stop_mode_var.get(),
                 log_cb=self.append_log,
                 progress_cb=self.set_progress,
                 cancel_flag=lambda: self._cancel_requested,
@@ -795,6 +805,7 @@ class M5TabFlasherApp:
                 soft_reset=soft_reset,
                 safe_mode=self.mpy_safe_mode_var.get(),
                 dtr_rts_mode=self.mpy_dtr_mode_var.get(),
+                stop_mode=self.mpy_stop_mode_var.get(),
                 log_cb=self.append_log,
                 progress_cb=self.set_progress,
                 cancel_flag=lambda: self._cancel_requested,
