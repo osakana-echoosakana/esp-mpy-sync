@@ -38,6 +38,7 @@ from .micropython_sync import (
     list_remote_files,
     pull_folder,
     push_folder,
+    stop_device_program,
 )
 
 
@@ -279,7 +280,14 @@ class M5TabFlasherApp:
             text="フォルダごと書き込む (PC → Device)",
             command=self.on_mpy_push,
         )
-        self.btn_mpy_push.pack(side=tk.LEFT)
+        self.btn_mpy_push.pack(side=tk.LEFT, padx=(0, 10))
+
+        self.btn_mpy_stop = ttk.Button(
+            btns,
+            text="実行中プログラムを停止 (Ctrl-C)",
+            command=self.on_mpy_stop,
+        )
+        self.btn_mpy_stop.pack(side=tk.LEFT)
 
     def _build_dump_tab(self) -> None:
         tab = ttk.Frame(self.notebook, padding=10)
@@ -536,6 +544,7 @@ class M5TabFlasherApp:
                 self.btn_mpy_list,
                 self.btn_mpy_pull,
                 self.btn_mpy_push,
+                self.btn_mpy_stop,
                 self.btn_dump,
                 self.btn_flash,
                 self.btn_git_push,
@@ -654,6 +663,18 @@ class M5TabFlasherApp:
     # ------------------------------------------------------------------
     # MicroPython フォルダ同期アクション
     # ------------------------------------------------------------------
+    def on_mpy_stop(self) -> None:
+        port = self._get_selected_port()
+        if not port:
+            return
+        baud = self._get_mpy_baud()
+
+        def task() -> None:
+            self.append_log(f"\n--- 実行中プログラム停止 ({port}) ---\n")
+            stop_device_program(port=port, baud=baud, log_cb=self.append_log)
+
+        self._run_in_thread("プログラム停止中...", task)
+
     def on_mpy_list(self) -> None:
         port = self._get_selected_port()
         if not port:

@@ -47,12 +47,19 @@ class MicroPythonError(RuntimeError):
 class MicroPythonRepl:
     """pyserial を用いた軽量 MicroPython Raw REPL クライアント."""
 
-    def __init__(self, port: str, baud: int = DEFAULT_MPY_BAUD, timeout: float = 5.0) -> None:
+    def __init__(
+        self,
+        port: str,
+        baud: int = DEFAULT_MPY_BAUD,
+        timeout: float = 5.0,
+        log_cb: Optional[LogCallback] = None,
+    ) -> None:
         if serial is None:
             raise MicroPythonError("pyserial がインストールされていません。")
         self.port = port
         self.baud = baud
         self.timeout = timeout
+        self.log_cb = log_cb
         self._ser = None
 
     def open(self) -> None:
@@ -87,6 +94,13 @@ class MicroPythonRepl:
             pass
         self.close()
 
+    def _read_available(self) -> bytes:
+        assert self._ser is not None
+        waiting = getattr(self._ser, "in_waiting", 0)
+        if waiting > 0:
+            return self._ser.read(waiting)
+        return self._ser.read(1)
+
     def _read_until(self, ending: bytes, timeout: Optional[float] = None) -> bytes:
         assert self._ser is not None
         deadline = time.monotonic() + (timeout if timeout is not None else self.timeout)
@@ -104,21 +118,67 @@ class MicroPythonRepl:
             f"デバイス応答タイムアウト (期待終端: {ending!r}, 受信末尾: {bytes(buf[-120:])!r})"
         )
 
+    def stop_running_program(self, max_attempts: int = 12, interval: float = 0.25) -> bool:
+        """実行中のプログラムへ Ctrl-C (KeyboardInterrupt) を繰り返し送り、REPLプロンプトまで停止させる."""
+        assert self._ser is not None
+        if self.log_cb:
+            self.log_cb("[MicroPython] 実行中のプログラムを停止しています (Ctrl-C)...\n")
+
+        self._ser.reset_input_buffer()
+        buf = bytearray()
+
+        for attempt in range(max_attempts):
+            # Ctrl-C を送信して実行中ループに割り込む
+            self._ser.write(b"\r\x03\x03")
+            deadline = time.monotonic() + interval
+            while time.monotonic() < deadline:
+                chunk = self._read_available()
+                if chunk:
+                    buf.extend(chunk)
+                    if b"\r\n>>> " in buf or buf.endswith(b">>> "):
+                        # 追加の出力を少し待ってバッファを掃除する
+                        time.sleep(0.1)
+                        self._ser.reset_input_buffer()
+                        if self.log_cb:
+                            self.log_cb(
+                                f"[MicroPython] プログラムを停止しました (試行 {attempt + 1} 回)。\n"
+                            )
+                        return True
+                else:
+                    time.sleep(0.01)
+
+        # プロンプト文字列が見えなかった場合も、念のためバッファを掃除して次段へ渡す
+        self._ser.reset_input_buffer()
+        if self.log_cb:
+            self.log_cb("[MicroPython] プロンプト応答を確認しつつ Raw REPL へ移行します...\n")
+        return False
+
     def enter_raw_repl(self) -> None:
         assert self._ser is not None
-        # 実行中のプログラムを中断して通常プロンプトへ戻す
-        self._ser.write(b"\r\x03\x03")
-        time.sleep(0.15)
-        self._ser.reset_input_buffer()
-        self._ser.write(b"\r\x03")
-        time.sleep(0.1)
-        self._ser.reset_input_buffer()
+        self.stop_running_program()
 
-        # Raw REPL へ移行 (Ctrl-A)
-        self._ser.write(b"\r\x01")
-        data = self._read_until(b"raw REPL; CTRL-B to exit\r\n>", timeout=self.timeout)
-        if b"raw REPL; CTRL-B to exit" not in data:
-            raise MicroPythonError("Raw REPL に入れませんでした。MicroPythonが動作しているか確認してください。")
+        last_err: Optional[Exception] = None
+        for retry in range(3):
+            self._ser.reset_input_buffer()
+            # Raw REPL へ移行 (Ctrl-A)
+            self._ser.write(b"\r\x01")
+            try:
+                data = self._read_until(b"raw REPL; CTRL-B to exit\r\n>", timeout=self.timeout)
+                if b"raw REPL; CTRL-B to exit" in data:
+                    return
+            except MicroPythonError as exc:
+                last_err = exc
+                # まだユーザーコードが動いている可能性があるため再度 Ctrl-C を送る
+                if self.log_cb:
+                    self.log_cb(
+                        f"[MicroPython] Raw REPL 移行リトライ ({retry + 1}/3): Ctrl-C 再送信...\n"
+                    )
+                self._ser.write(b"\r\x03\x03")
+                time.sleep(0.3)
+
+        raise MicroPythonError(
+            f"Raw REPL に入れませんでした。実行中のプログラムが停止できないか、MicroPythonが動作していません。\n{last_err}"
+        )
 
     def exit_raw_repl(self) -> None:
         if self._ser is not None:
@@ -192,17 +252,31 @@ def _build_walk_code(remote_root: str) -> str:
     )
 
 
+def stop_device_program(
+    port: str,
+    baud: int = DEFAULT_MPY_BAUD,
+    log_cb: Optional[LogCallback] = None,
+) -> bool:
+    """デバイス上で動作中の MicroPython プログラムを Ctrl-C で停止させる."""
+    repl = MicroPythonRepl(port=port, baud=baud, log_cb=log_cb)
+    repl.open()
+    try:
+        return repl.stop_running_program()
+    finally:
+        repl.close()
+
+
 def list_remote_files(
     port: str,
     remote_root: str = "/",
     baud: int = DEFAULT_MPY_BAUD,
     log_cb: Optional[LogCallback] = None,
 ) -> List[RemoteEntry]:
-    """デバイス上のファイル・ディレクトリ一覧を再帰取得する."""
+    """実行中プログラムを停止し、デバイス上のファイル・ディレクトリ一覧を再帰取得する."""
     root = normalize_remote_root(remote_root)
     if log_cb:
         log_cb(f"[MicroPython] {port} ({baud} bps) へ接続し '{root}' をスキャン中...\n")
-    with MicroPythonRepl(port=port, baud=baud) as repl:
+    with MicroPythonRepl(port=port, baud=baud, log_cb=log_cb) as repl:
         out = repl.exec_raw(_build_walk_code(root), timeout=20.0)
     raw_list = json.loads(out.strip() or "[]")
     entries = [RemoteEntry(path=item[0], is_dir=bool(item[1]), size=int(item[2])) for item in raw_list]
@@ -282,7 +356,7 @@ def pull_folder(
     progress_cb: Optional[ProgressCallback] = None,
     cancel_flag: Optional[Callable[[], bool]] = None,
 ) -> Tuple[bool, List[Path]]:
-    """MicroPython デバイスからフォルダ構造ごとローカルディレクトリへ吸い出す."""
+    """実行中プログラムを停止し、MicroPython デバイスからフォルダ構造ごとローカルディレクトリへ吸い出す."""
     root = normalize_remote_root(remote_root)
     local_dir.mkdir(parents=True, exist_ok=True)
     saved_files: List[Path] = []
@@ -292,7 +366,7 @@ def pull_folder(
     if progress_cb:
         progress_cb(0.0)
 
-    with MicroPythonRepl(port=port, baud=baud) as repl:
+    with MicroPythonRepl(port=port, baud=baud, log_cb=log_cb) as repl:
         out = repl.exec_raw(_build_walk_code(root), timeout=20.0)
         raw_list = json.loads(out.strip() or "[]")
         entries = [RemoteEntry(path=i[0], is_dir=bool(i[1]), size=int(i[2])) for i in raw_list]
@@ -361,7 +435,7 @@ def push_folder(
     progress_cb: Optional[ProgressCallback] = None,
     cancel_flag: Optional[Callable[[], bool]] = None,
 ) -> bool:
-    """ローカルフォルダ内のプログラム・データ一式を MicroPython デバイスへ書き込む."""
+    """実行中プログラムを停止し、ローカルフォルダ内のプログラム・データ一式を MicroPython デバイスへ書き込む."""
     if not local_dir.is_dir():
         if log_cb:
             log_cb(f"[エラー] フォルダが存在しません: {local_dir}\n")
@@ -379,7 +453,7 @@ def push_folder(
     if progress_cb:
         progress_cb(0.0)
 
-    with MicroPythonRepl(port=port, baud=baud) as repl:
+    with MicroPythonRepl(port=port, baud=baud, log_cb=log_cb) as repl:
         if root != "/":
             _ensure_remote_dirs(repl, root)
 

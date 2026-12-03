@@ -209,6 +209,35 @@ class TestMicroPythonSync(unittest.TestCase):
             self.assertEqual(bytes(written["/main.py"]), b"print('ok')\n")
             self.assertEqual(bytes(written["/lib/util.py"]), b"VAL = 42\n")
 
+    def test_stop_running_program_sends_ctrl_c_until_prompt(self) -> None:
+        class FakeSerial:
+            def __init__(self) -> None:
+                self.writes = []
+                self._chunks = [b"loop running...\r\n", b"KeyboardInterrupt:\r\n>>> "]
+
+            @property
+            def in_waiting(self) -> int:
+                return len(self._chunks[0]) if self._chunks else 0
+
+            def read(self, n: int = 1) -> bytes:
+                if self._chunks:
+                    return self._chunks.pop(0)
+                return b""
+
+            def write(self, data: bytes) -> int:
+                self.writes.append(data)
+                return len(data)
+
+            def reset_input_buffer(self) -> None:
+                pass
+
+        with mock.patch.object(mpy, "serial", object()):
+            repl = mpy.MicroPythonRepl(port="COM5")
+            repl._ser = FakeSerial()
+            stopped = repl.stop_running_program(max_attempts=5, interval=0.05)
+        self.assertTrue(stopped)
+        self.assertTrue(any(b"\x03" in w for w in repl._ser.writes))
+
 
 class TestGitManager(unittest.TestCase):
     def test_init_and_status(self) -> None:
